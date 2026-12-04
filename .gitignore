@@ -8,3 +8,5 @@ SnorlaxTheDog_Gestures-new/
 results/
 
 .DS_Store
+
+**/secrets.h

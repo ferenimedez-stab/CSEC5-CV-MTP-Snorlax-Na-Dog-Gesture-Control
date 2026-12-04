@@ -28,6 +28,7 @@ src/vision/demo_app.py                demo app: live webcam, image mode, pipelin
 src/robot/controller.py               laptop -> Arduino link; drive the robot with the keyboard
 arduino/motor_test/motor_test.ino     wiring check: forward, backward, left, right in a loop
 arduino/robot_controller/robot_controller.ino   receives commands from the laptop and drives the motors
+arduino/esp32_cam/CameraWebServer     ESP32 CAM camera feed setup (not yet wired to robot)
 models/  results/midterm/
 ```
 
@@ -110,7 +111,7 @@ Close the Arduino Serial Monitor first (only one program can use the port at a t
 
 * **macOS:**
   ```bash
-  .venv/bin/python src/robot/controller.py                              # lists the serial ports
+  .venv/bin/python -m serial.tools.list_ports -v                         # lists the serial ports
   .venv/bin/python src/robot/controller.py --port /dev/cu.usbserial-110  # use your port from the list
   ```
 * **Windows:**
@@ -141,3 +142,18 @@ Releasing a key stops the robot.
 
 ## Dataset
 See [dataset/README.md](dataset/README.md). HaGRID Sample 30k 384p from Kaggle (CC BY-SA 4.0).
+
+## References
+The following (online) resources were used:
+
+### ESP32 CAM Setup:
+
+- [Getting Started With ESP32-CAM
+](https://lastminuteengineers.com/getting-started-with-esp32-cam/)
+- [Getting Started Programming ESP32-CAM With ESP32-CAM-MB Micro USB Programmer Serial Converter Loader](https://youtu.be/z67mfL63e2M?si=26mvK6-zUNTcMY8L)
+  - To preview the live camera feed, open CameraWebServer.ino > Serial Monitor > set baud to 115200
+
+
+
+
+---
