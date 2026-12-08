@@ -152,6 +152,8 @@ The following (online) resources were used:
 ](https://lastminuteengineers.com/getting-started-with-esp32-cam/)
 - [Getting Started Programming ESP32-CAM With ESP32-CAM-MB Micro USB Programmer Serial Converter Loader](https://youtu.be/z67mfL63e2M?si=26mvK6-zUNTcMY8L)
   - To preview the live camera feed, open CameraWebServer.ino > Serial Monitor > set baud to 115200
+  - [Official Espressif arduino-esp32 CameraWebServer example](https://github.com/espressif/arduino-esp32/blob/master/libraries/ESP32/examples/Camera/CameraWebServer/CameraWebServer.ino)
+  - [Official Espressif Arduino-ESP32 Wi-Fi API Documentation](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/wifi.html)
 
 
 
