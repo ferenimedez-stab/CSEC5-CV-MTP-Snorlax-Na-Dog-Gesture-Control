@@ -6,3 +6,5 @@ models/best.pt
 SnorlaxTheDog_Gestures/
 SnorlaxTheDog_Gestures-new/
 results/
+/ComVi- Finals Project/gesture-robot/esp32cam_bridge/secrets.h
+.claude/
