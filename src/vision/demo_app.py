@@ -15,6 +15,9 @@ import argparse
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,9 +49,16 @@ KEY_LEFT, KEY_RIGHT = {2424832, 65361, ord("a")}, {2555904, 65363, ord("d")}
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 SHORTCUTS = [("p", "Pipeline view on / off"), ("o", "Open image(s)"), ("f", "Open a folder of images"),
              ("c", "Back to live camera"), ("<- ->", "Previous / next image"), ("[  ]", "Threshold - / + 0.05"),
-             ("s", "Save screenshot"),
+             ("v", "Switch webcam / ESP32-CAM"), ("r", "Cycle camera frame size"),
+             ("e", "Toggle ESP32 auto exposure"), ("s", "Save screenshot"),
              ("m", "Mirror on / off"), ("l", "Low-light enhancement on / off"), ("h", "Pin this help"),
              ("q", "Quit")]
+ROBOT_COMMANDS = {"STOP": "S", "FORWARD": "F", "BACKWARD": "B", "LEFT": "L", "RIGHT": "R"}
+ROBOT_TIMEOUT = 1.5
+FRAME_DIMENSIONS = {
+    "QQVGA": (160, 120), "QVGA": (320, 240),
+    "VGA": (640, 480), "SVGA": (800, 600),
+}
 
 
 # ------------------------------------------------------------------ drawing helpers
@@ -175,6 +185,156 @@ class AsyncDetector(threading.Thread):
             self.cv.notify()
 
 
+class RobotSender:
+    """Keep the Uno watchdog fed without blocking the preview/inference loop."""
+
+    def __init__(self, esp_ip):
+        self.esp_ip = esp_ip
+        self.command = "S"
+        self.running = True
+        self.connected = False
+        self.error = None
+        self.interval = 0.15
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def set_command(self, command):
+        with self.lock:
+            self.command = command if command in {"F", "B", "L", "R", "S"} else "S"
+
+    def set_interval(self, interval):
+        with self.lock:
+            self.interval = min(max(interval, 0.05), 0.4)
+
+    def status(self):
+        with self.lock:
+            if self.connected:
+                return "Connected"
+            return "Connecting..." if self.error is None else "Unavailable"
+
+    def _send(self, command):
+        query = urllib.parse.urlencode({"c": command})
+        url = f"http://{self.esp_ip}/cmd?{query}"
+        with urllib.request.urlopen(url, timeout=ROBOT_TIMEOUT) as response:
+            response.read()
+
+    def _loop(self):
+        while True:
+            with self.lock:
+                if not self.running:
+                    return
+                command = self.command
+                interval = self.interval
+            try:
+                self._send(command)
+            except (urllib.error.URLError, TimeoutError) as exc:
+                message = str(exc)
+                with self.lock:
+                    changed = message != self.error
+                    self.error = message
+                    self.connected = False
+                if changed:
+                    print(f"ESP32-CAM command failed: {message}")
+            else:
+                with self.lock:
+                    restored = self.error is not None
+                    self.error = None
+                    self.connected = True
+                if restored:
+                    print("ESP32-CAM connection restored.")
+            time.sleep(interval)
+
+    def close(self):
+        with self.lock:
+            self.command = "S"
+            self.running = False
+        self.thread.join(timeout=2)
+        try:
+            self._send("S")
+        except (urllib.error.URLError, TimeoutError) as exc:
+            print(f"Could not send final stop command: {exc}")
+
+
+class CameraSettingsSender:
+    def __init__(self, esp_ip):
+        self.esp_ip = esp_ip
+        self.pending = {}
+        self.running = True
+        self.applied = False
+        self.error = None
+        self.flash_enabled = False
+        self.condition = threading.Condition()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def set_settings(self, settings):
+        with self.condition:
+            self.pending.update(settings)
+            if "flash" in settings:
+                self.flash_enabled = bool(settings["flash"])
+            self.applied = False
+            self.condition.notify()
+
+    def status(self):
+        with self.condition:
+            if self.pending:
+                return "Applying..."
+            if self.error:
+                return "Unavailable"
+            return "Applied" if self.applied else "Ready"
+
+    def _send(self, settings):
+        query = urllib.parse.urlencode(settings)
+        url = f"http://{self.esp_ip}/camera?{query}"
+        with urllib.request.urlopen(url, timeout=ROBOT_TIMEOUT) as response:
+            response.read()
+
+    def _loop(self):
+        while True:
+            with self.condition:
+                while self.running and not self.pending:
+                    if self.flash_enabled:
+                        self.condition.wait(timeout=1.0)
+                        break
+                    self.condition.wait()
+                if not self.running:
+                    return
+                if self.pending:
+                    settings = self.pending
+                    self.pending = {}
+                elif self.flash_enabled:
+                    settings = {"flash": 1}
+                else:
+                    continue
+            try:
+                self._send(settings)
+            except (urllib.error.URLError, TimeoutError) as exc:
+                message = str(exc)
+                with self.condition:
+                    changed = message != self.error
+                    self.error = message
+                if changed:
+                    print(f"ESP32-CAM setting failed: {message}")
+            else:
+                with self.condition:
+                    restored = self.error is not None
+                    self.error = None
+                    self.applied = True
+                if restored:
+                    print("ESP32-CAM camera settings connection restored.")
+
+    def close(self):
+        with self.condition:
+            self.running = False
+            self.condition.notify_all()
+        self.thread.join(timeout=2)
+        try:
+            self._send({"flash": 0, "agc": 1})
+        except (urllib.error.URLError, TimeoutError) as exc:
+            print(f"Could not restore ESP32-CAM camera defaults: {exc}")
+
+
 # ------------------------------------------------------------------ app
 class DemoApp:
     def __init__(self, args):
@@ -183,34 +343,63 @@ class DemoApp:
         self.worker = AsyncDetector(self.det, self.lock)
         self.worker.start()
         self.camera_index = args.camera
+        self.stream_url = getattr(args, "stream_url", None)
+        esp_ip = getattr(args, "esp_ip", None)
+        self.robot = RobotSender(esp_ip) if esp_ip else None
+        self.camera_settings_sender = CameraSettingsSender(esp_ip) if esp_ip else None
+        self.esp_stream_url = f"http://{esp_ip}:81/stream" if esp_ip else None
+        self.using_esp_camera = self.stream_url is not None
+        self.frame_size = "SVGA"
+        self.stream_fps = 20
+        self.jpeg_quality = 12
+        self.camera_brightness = 1
+        self.camera_contrast = 0
+        self.camera_exposure = 0
+        self.manual_exposure = 300
+        self.auto_exposure = True
+        self.auto_gain = True
+        self.manual_gain = 0
+        self.flash_enabled = False
+        self.confirm_frames = C.SMOOTH_WINDOW
+        self.command_interval = 0.15
         self.cap = None
         self.mode = "LIVE"
         self.pipeline = False
         self.mirror = True
         self.images, self.idx = [], 0
-        self.history = deque(maxlen=C.SMOOTH_WINDOW)
+        self.history = deque(maxlen=20)
         self.last_seq = 0
         self.cam_fps = self.det_rate = 0.0
         self.prev_frame_t = self.prev_det_t = time.perf_counter()
         self.message, self.message_until = "", 0.0
         self.mouse = (-1, -1)
         self.help_pinned = False
-        self.slider = None          # (x1, x2, y) of the threshold slider track, set while drawing
-        self.dragging = False
+        self.slider = None          # confidence slider: (x1, x2, y)
+        self.camera_sliders = {}
+        self.tab_buttons = {}
+        self.camera_buttons = {}
+        self.dragging = None
+        self.control_page = "model"
         self.image_cache = None
         if args.images:
             self.load_images(collect_images(args.images))
         else:
             self.open_camera()
+            if self.using_esp_camera:
+                self.send_camera_settings()
 
     # ---------------------------------------------------------------- input
     def open_camera(self):
         if self.cap is None or not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-            if not self.cap.isOpened():
-                self.cap = cv2.VideoCapture(self.camera_index)
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            if self.stream_url:
+                self.cap = cv2.VideoCapture(self.stream_url)
+            else:
+                self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+                if not self.cap.isOpened():
+                    self.cap = cv2.VideoCapture(self.camera_index)
+                width, height = FRAME_DIMENSIONS[self.frame_size]
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         if self.cap.isOpened():
             self.mode = "LIVE"
             self.history.clear()
@@ -218,6 +407,112 @@ class DemoApp:
         else:
             self.flash("Camera not available - press o to open images")
             self.mode = "IMAGE"
+
+    def send_camera_settings(self):
+        if self.camera_settings_sender is not None:
+            settings = {
+                "size": self.frame_size,
+                "fps": self.stream_fps,
+                "quality": self.jpeg_quality,
+                "brightness": self.camera_brightness,
+                "contrast": self.camera_contrast,
+                "auto": int(self.auto_exposure),
+                "agc": int(self.auto_gain),
+                "flash": int(self.flash_enabled),
+            }
+            if self.auto_exposure:
+                settings["exposure"] = self.camera_exposure
+            else:
+                settings["aec_value"] = self.manual_exposure
+            if not self.auto_gain:
+                settings["agc_gain"] = self.manual_gain
+            self.camera_settings_sender.set_settings(settings)
+
+    def set_camera_value(self, key, value):
+        if key == "size":
+            sizes = ("QQVGA", "QVGA", "VGA", "SVGA")
+            self.frame_size = sizes[int(value) % len(sizes)]
+        elif key == "quality":
+            self.jpeg_quality = int(round(value))
+        elif key == "fps":
+            self.stream_fps = int(round(value))
+        elif key == "brightness":
+            self.camera_brightness = int(round(value))
+        elif key == "contrast":
+            self.camera_contrast = int(round(value))
+        elif key == "exposure":
+            self.camera_exposure = int(round(value))
+        elif key == "aec_value":
+            self.manual_exposure = int(round(value))
+        elif key == "agc_gain":
+            self.manual_gain = int(round(value))
+        elif key == "confirm":
+            self.confirm_frames = int(round(value))
+        elif key == "interval":
+            self.command_interval = round(value, 2)
+            if self.robot:
+                self.robot.set_interval(self.command_interval)
+
+        if key in {"size", "fps", "quality", "brightness", "contrast", "exposure", "aec_value", "agc_gain"}:
+            if self.using_esp_camera and self.camera_settings_sender:
+                setting_value = {
+                    "size": self.frame_size,
+                    "fps": self.stream_fps,
+                    "quality": self.jpeg_quality,
+                    "brightness": self.camera_brightness,
+                    "contrast": self.camera_contrast,
+                    "exposure": self.camera_exposure,
+                    "aec_value": self.manual_exposure,
+                    "agc_gain": self.manual_gain,
+                }[key]
+                self.camera_settings_sender.set_settings({key: setting_value})
+            elif key == "size" and self.cap is not None and self.cap.isOpened():
+                width, height = FRAME_DIMENSIONS[self.frame_size]
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+
+    def toggle_auto_exposure(self):
+        self.auto_exposure = not self.auto_exposure
+        if self.using_esp_camera and self.camera_settings_sender:
+            settings = {"auto": int(self.auto_exposure)}
+            if self.auto_exposure:
+                settings["exposure"] = self.camera_exposure
+            else:
+                settings["aec_value"] = self.manual_exposure
+            self.camera_settings_sender.set_settings(settings)
+        self.flash(f"ESP32 auto exposure {'on' if self.auto_exposure else 'off'}")
+
+    def toggle_auto_gain(self):
+        self.auto_gain = not self.auto_gain
+        settings = {"agc": int(self.auto_gain)}
+        if not self.auto_gain:
+            settings["agc_gain"] = self.manual_gain
+        if self.using_esp_camera and self.camera_settings_sender:
+            self.camera_settings_sender.set_settings(settings)
+        self.flash(f"ESP32 auto gain {'on' if self.auto_gain else 'off'}")
+
+    def toggle_flash(self):
+        if not self.using_esp_camera or self.camera_settings_sender is None:
+            self.flash("ESP32-CAM flash requires the ESP32-CAM source")
+            return
+        self.flash_enabled = not self.flash_enabled
+        self.camera_settings_sender.set_settings({"flash": int(self.flash_enabled)})
+        self.flash(f"ESP32-CAM flash {'on' if self.flash_enabled else 'off'}")
+
+    def toggle_camera_source(self):
+        if not self.esp_stream_url:
+            self.flash("ESP32-CAM source requires an ESP IP")
+            return
+        self.using_esp_camera = not self.using_esp_camera
+        self.stream_url = self.esp_stream_url if self.using_esp_camera else None
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+        self.history.clear()
+        self.open_camera()
+        if self.using_esp_camera:
+            self.send_camera_settings()
+        self.flash(f"Camera source: {'ESP32-CAM' if self.using_esp_camera else 'Laptop webcam'}")
 
     def load_images(self, files):
         if not files:
@@ -240,7 +535,8 @@ class DemoApp:
                 return None, "Camera read failed"
             if self.mirror:   # selfie view; all 5 gestures look the same mirrored
                 frame = cv2.flip(frame, 1)
-            return frame, f"Camera {self.camera_index}"
+            source = "ESP32-CAM stream" if self.stream_url else f"Camera {self.camera_index}"
+            return frame, source
         if not self.images:
             return None, "No images loaded"
         path = self.images[self.idx]
@@ -256,8 +552,11 @@ class DemoApp:
             return res.dets[0].label if res and res.dets else None
         if not self.history:
             return None
-        label, votes = Counter(self.history).most_common(1)[0]
-        return label if votes > len(self.history) // 2 else None
+        recent = list(self.history)[-self.confirm_frames:]
+        if len(recent) < self.confirm_frames:
+            return None
+        label, votes = Counter(recent).most_common(1)[0]
+        return label if label is not None and votes > len(recent) // 2 else None
 
     # ---------------------------------------------------------------- drawing
     def draw_banner(self, cv_, label, res, source):
@@ -292,9 +591,32 @@ class DemoApp:
         cv2.rectangle(cv_, (x0, y0), (W, H), PANEL, -1)
         cv2.line(cv_, (x0, y0), (x0, H), LINE, 1)
         pad, right = x0 + 20, W - 20
+        self.tab_buttons = {
+            "model": (x0 + 16, y0 + 8, x0 + 152, y0 + 36),
+            "camera": (x0 + 162, y0 + 8, x0 + 298, y0 + 36),
+        }
+        for key, title in (("model", "MODEL"), ("camera", "CAMERA / ROBOT")):
+            x1, y1, x2, y2 = self.tab_buttons[key]
+            selected = key == self.control_page
+            cv2.rectangle(cv_, (x1, y1), (x2, y2), PANEL2 if selected else BG, -1)
+            cv2.rectangle(cv_, (x1, y1), (x2, y2), ACCENT if selected else LINE, 1)
+            scale = 0.43 if key == "camera" else 0.48
+            text(cv_, title, (x1 + 10, y1 + 19), scale, TEXT if selected else MUTED, 1)
+
+        self.camera_sliders = {}
+        self.camera_buttons = {}
+        if self.control_page == "camera":
+            self.slider = None
+            self.draw_camera_controls(cv_, pad, right, y0)
+            cx, cy = W - 34, H - 30
+            hover = (cx - 16 <= self.mouse[0] <= cx + 16 and cy - 16 <= self.mouse[1] <= cy + 16)
+            cv2.circle(cv_, (cx, cy), 14, ACCENT if (hover or self.help_pinned) else MUTED, 2, cv2.LINE_AA)
+            text(cv_, "i", (cx - 4, cy + 7), 0.6, ACCENT if (hover or self.help_pinned) else MUTED, 2)
+            text_right(cv_, "Shortcuts", cx - 24, cy + 6, 0.5, MUTED)
+            return hover
 
         # --- gesture confidence bars (all classes)
-        y = y0 + 34
+        y = y0 + 50
         text(cv_, "GESTURE CONFIDENCE", (pad, y), 0.5, MUTED, 1)
         scores = res.scores if res is not None else np.zeros(len(C.CLASSES))
         detected = {d.label for d in res.dets} if res else set()
@@ -341,9 +663,11 @@ class DemoApp:
             rows = [("Camera", f"{self.cam_fps:.1f} FPS"),
                     ("Detection", f"{self.det_rate:.1f} / s"),
                     ("Inference", f"{res.ms:.0f} ms" if res else "-"),
-                    ("Smoothing", f"{C.SMOOTH_WINDOW} results"),
+                    ("Smoothing", f"{self.confirm_frames} results"),
                     ("Low-light", ("Active" if res and res.enhanced else "Auto") if self.det.low_light else "Off"),
                     ("Mirror", "On" if self.mirror else "Off")]
+            if self.robot:
+                rows.append(("Robot link", self.robot.status()))
         else:
             rows = [("Image", f"{self.idx + 1} / {len(self.images)}" if self.images else "-"),
                     ("Inference", f"{res.ms:.0f} ms" if res else "-"),
@@ -361,6 +685,103 @@ class DemoApp:
         text(cv_, "i", (cx - 4, cy + 7), 0.6, ACCENT if (hover or self.help_pinned) else MUTED, 2)
         text_right(cv_, "Shortcuts", cx - 24, cy + 6, 0.5, MUTED)
         return hover
+
+    def draw_control_button(self, cv_, key, title, bounds, enabled=True):
+        x1, y1, x2, y2 = bounds
+        self.camera_buttons[key] = bounds
+        fill = PANEL2 if enabled else BG
+        cv2.rectangle(cv_, (x1, y1), (x2, y2), fill, -1)
+        cv2.rectangle(cv_, (x1, y1), (x2, y2), ACCENT if enabled else LINE, 1)
+        text(cv_, title, (x1 + 10, y1 + (y2 - y1) // 2 + 5), 0.48, TEXT if enabled else MUTED)
+
+    def draw_camera_slider(self, cv_, key, title, value, minimum, maximum, y, value_text, enabled=True):
+        x0, x1 = W - SIDEBAR_W + 26, W - 26
+        text(cv_, title, (x0, y), 0.46, TEXT if enabled else MUTED)
+        text_right(cv_, value_text, x1, y, 0.46, TEXT if enabled else MUTED)
+        tx1, tx2, ty = x0 + 4, x1 - 4, y + 15
+        self.camera_sliders[key] = (tx1, tx2, ty, minimum, maximum, enabled)
+        fraction = min(max((value - minimum) / (maximum - minimum), 0.0), 1.0)
+        knob = tx1 + int((tx2 - tx1) * fraction)
+        color = ACCENT if enabled else LINE
+        cv2.line(cv_, (tx1, ty), (tx2, ty), LINE, 5, cv2.LINE_AA)
+        cv2.line(cv_, (tx1, ty), (knob, ty), color, 5, cv2.LINE_AA)
+        cv2.circle(cv_, (knob, ty), 8, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(cv_, (knob, ty), 8, color, 2, cv2.LINE_AA)
+
+    def draw_camera_controls(self, cv_, pad, right, y0):
+        text(cv_, "VIDEO INPUT", (pad, y0 + 56), 0.48, MUTED, 1)
+        source_name = "ESP32-CAM" if self.using_esp_camera else "Laptop webcam"
+        self.draw_control_button(
+            cv_, "source", f"Source: {source_name}",
+            (pad, y0 + 64, right, y0 + 92), self.esp_stream_url is not None,
+        )
+        self.draw_control_button(
+            cv_, "size", f"Frame size: {self.frame_size}",
+            (pad, y0 + 100, right, y0 + 128),
+        )
+
+        hardware_enabled = self.using_esp_camera and self.camera_settings_sender is not None
+        self.draw_camera_slider(
+            cv_, "quality", "JPEG quality (lower = better)", self.jpeg_quality, 4, 63,
+            y0 + 146, str(self.jpeg_quality), hardware_enabled,
+        )
+        self.draw_camera_slider(
+            cv_, "fps", "ESP32 stream target FPS", self.stream_fps, 5, 30,
+            y0 + 185, str(self.stream_fps), hardware_enabled,
+        )
+        self.draw_camera_slider(
+            cv_, "brightness", "Brightness", self.camera_brightness, -2, 2,
+            y0 + 224, f"{self.camera_brightness:+d}", hardware_enabled,
+        )
+        self.draw_camera_slider(
+            cv_, "contrast", "Contrast", self.camera_contrast, -2, 2,
+            y0 + 263, f"{self.camera_contrast:+d}", hardware_enabled,
+        )
+        if self.auto_exposure:
+            exposure_key, exposure_label = "exposure", "Exposure bias"
+            exposure_value, exposure_min, exposure_max = self.camera_exposure, -2, 2
+            exposure_text = f"{self.camera_exposure:+d}"
+        else:
+            exposure_key, exposure_label = "aec_value", "Manual exposure"
+            exposure_value, exposure_min, exposure_max = self.manual_exposure, 0, 1200
+            exposure_text = str(self.manual_exposure)
+        self.draw_camera_slider(
+            cv_, exposure_key, exposure_label, exposure_value, exposure_min, exposure_max,
+            y0 + 302, exposure_text, hardware_enabled,
+        )
+        button_mid = pad + (right - pad) // 2
+        self.draw_control_button(
+            cv_, "auto", f"Auto Exp: {'ON' if self.auto_exposure else 'OFF'}",
+            (pad, y0 + 330, button_mid - 5, y0 + 358), hardware_enabled,
+        )
+        self.draw_control_button(
+            cv_, "auto_gain", f"Auto Gain: {'ON' if self.auto_gain else 'OFF'}",
+            (button_mid + 5, y0 + 330, right, y0 + 358), hardware_enabled,
+        )
+        self.draw_control_button(
+            cv_, "flash", f"Flash: {'ON' if self.flash_enabled else 'OFF'}",
+            (pad, y0 + 366, right, y0 + 394), hardware_enabled,
+        )
+        self.draw_camera_slider(
+            cv_, "agc_gain", "Manual gain", self.manual_gain, 0, 30,
+            y0 + 411, str(self.manual_gain), hardware_enabled and not self.auto_gain,
+        )
+        self.draw_camera_slider(
+            cv_, "confirm", "Confirm gesture", self.confirm_frames, 1, 10,
+            y0 + 450, f"{self.confirm_frames} frames",
+        )
+        self.draw_camera_slider(
+            cv_, "interval", "Robot command interval", self.command_interval, 0.05, 0.4,
+            y0 + 491, f"{self.command_interval:.2f}s",
+        )
+
+        if self.using_esp_camera and self.camera_settings_sender is not None:
+            settings_status = self.camera_settings_sender.status()
+        else:
+            settings_status = "Select ESP32-CAM for sensor controls"
+        text(cv_, f"Camera settings: {settings_status}", (pad, y0 + 538), 0.40, MUTED)
+        if self.robot:
+            text(cv_, f"Robot link: {self.robot.status()}", (pad, y0 + 563), 0.43, MUTED)
 
     def draw_help(self, cv_):
         w, h = 400, 44 + len(SHORTCUTS) * 30
@@ -435,15 +856,59 @@ class DemoApp:
 
     def on_mouse(self, event, x, y, flags, param):
         self.mouse = (x, y)
-        if self.slider is None or self.pipeline:
+        if self.pipeline:
             return
-        x1, x2, ty = self.slider
-        if event == cv2.EVENT_LBUTTONDOWN and x1 - 12 <= x <= x2 + 12 and abs(y - ty) <= 14:
-            self.dragging = True
+        if event == cv2.EVENT_LBUTTONDOWN:
+            for name, bounds in self.tab_buttons.items():
+                x1, y1, x2, y2 = bounds
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    self.control_page = name
+                    self.dragging = None
+                    return
+
+            if self.control_page == "camera":
+                for name, bounds in self.camera_buttons.items():
+                    x1, y1, x2, y2 = bounds
+                    if x1 <= x <= x2 and y1 <= y <= y2:
+                        if name == "source":
+                            self.toggle_camera_source()
+                        elif name == "size":
+                            sizes = ("QQVGA", "QVGA", "VGA", "SVGA")
+                            next_index = (sizes.index(self.frame_size) + 1) % len(sizes)
+                            self.set_camera_value("size", next_index)
+                        elif name == "auto" and self.using_esp_camera:
+                            self.toggle_auto_exposure()
+                        elif name == "auto_gain" and self.using_esp_camera:
+                            self.toggle_auto_gain()
+                        elif name == "flash" and self.using_esp_camera:
+                            self.toggle_flash()
+                        return
+                for name, slider in self.camera_sliders.items():
+                    x1, x2, ty, _, _, enabled = slider
+                    if enabled and x1 - 10 <= x <= x2 + 10 and abs(y - ty) <= 12:
+                        self.dragging = name
+                        self.update_camera_slider(name, x)
+                        return
+            elif self.control_page == "model" and self.slider is not None:
+                x1, x2, ty = self.slider
+                if x1 - 12 <= x <= x2 + 12 and abs(y - ty) <= 14:
+                    self.dragging = "confidence"
+                    self.set_conf((x - x1) / (x2 - x1))
+                    return
+
+        if event == cv2.EVENT_MOUSEMOVE and isinstance(self.dragging, str):
+            if self.dragging == "confidence" and self.slider is not None:
+                x1, x2, _ = self.slider
+                self.set_conf((x - x1) / (x2 - x1))
+            elif self.dragging in self.camera_sliders:
+                self.update_camera_slider(self.dragging, x)
         elif event == cv2.EVENT_LBUTTONUP:
-            self.dragging = False
-        if self.dragging and event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_MOUSEMOVE):
-            self.set_conf((x - x1) / (x2 - x1))
+            self.dragging = None
+
+    def update_camera_slider(self, name, x):
+        x1, x2, _, minimum, maximum, _ = self.camera_sliders[name]
+        fraction = min(max((x - x1) / (x2 - x1), 0.0), 1.0)
+        self.set_camera_value(name, minimum + fraction * (maximum - minimum))
 
     def handle_key(self, key, canvas):
         k = key & 0xFF
@@ -459,6 +924,14 @@ class DemoApp:
             self.set_conf(self.det.conf + 0.05)
         elif k == ord("m"):
             self.mirror = not self.mirror
+        elif k == ord("v"):
+            self.toggle_camera_source()
+        elif k == ord("r"):
+            sizes = ("QQVGA", "QVGA", "VGA", "SVGA")
+            next_index = (sizes.index(self.frame_size) + 1) % len(sizes)
+            self.set_camera_value("size", next_index)
+        elif k == ord("e"):
+            self.toggle_auto_exposure()
         elif k == ord("l"):
             self.det.low_light = not self.det.low_light
             self.flash(f"Low-light enhancement {'on (auto)' if self.det.low_light else 'off'}")
@@ -483,8 +956,12 @@ class DemoApp:
         """Produce one canvas for the current mode."""
         frame, source = self.next_input()
         if frame is None:
+            if self.robot:
+                self.robot.set_command("S")
             return self.render(None, None, None, source)
         if self.mode == "IMAGE":
+            if self.robot:
+                self.robot.set_command("S")
             key = (self.idx, self.det.conf, self.det.low_light)
             if self.image_cache is None or self.image_cache[0] != key:   # re-run only when something changed
                 self.image_cache = (key, run_detection(self.det, self.lock, frame))
@@ -501,7 +978,12 @@ class DemoApp:
             self.history.append(res.dets[0].label if res.dets else None)
             self.det_rate = 0.8 * self.det_rate + 0.2 / max(now - self.prev_det_t, 1e-6)
             self.prev_det_t = now
-        return self.render(frame, res, self.smoothed_label(res), source)
+        label = self.smoothed_label(res)
+        if self.robot:
+            action = C.COMMANDS.get(label) if label is not None else None
+            command = ROBOT_COMMANDS.get(action, "S") if action is not None else "S"
+            self.robot.set_command(command)
+        return self.render(frame, res, label, source)
 
     def run(self):
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -523,6 +1005,10 @@ class DemoApp:
             self.worker.stop()
             if self.cap is not None:
                 self.cap.release()
+            if self.robot:
+                self.robot.close()
+            if self.camera_settings_sender:
+                self.camera_settings_sender.close()
             cv2.destroyAllWindows()
 
 
