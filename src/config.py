@@ -58,4 +58,11 @@ DECISION_WINDOW = 5           # last n per-frame results considered
 DECISION_AGREE = 4            # a movement command needs k of the last n results to agree; otherwise STOP
 STALE_AFTER_S = 0.5           # no fresh detection result for this long => STOP
 MIN_BOX_AREA = 0.002          # ignore hands smaller than this fraction of the frame (far-away people)
+# Operator lock: the hand that first holds a gesture steadily becomes the operator; other hands are
+# ignored (except a fist, which always stops the robot).
+LOCK_RELEASE_S = 2.0          # operator's hand unseen this long => lock released, anyone may take over
+LOCK_REACH = 1.0              # search radius for the operator's hand, in its box diagonals ...
+LOCK_REACH_PER_S = 10.0       # ... plus this many diagonals per second since it was last seen
+LOCK_REACH_MAX = 2.5          # ... but never more than this many (a neighbour's hand stays ignored)
+LOCK_MAX_SCALE = 3.0          # ... and grow or shrink by up to this factor in area
 ESP32_STREAM_URL = "http://192.168.4.1:81/stream"   # ESP32-CAM soft-AP default address
