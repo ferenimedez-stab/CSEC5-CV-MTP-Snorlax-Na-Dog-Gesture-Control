@@ -50,9 +50,12 @@ CAMERA_INDEX = 0
 # One-letter commands understood by arduino/robot_controller (F/B/L/R/S).
 COMMAND_LETTERS = {"fist": "S", "like": "F", "palm": "B", "rock": "L", "call": "R"}
 STOP = "S"
-# Per-gesture acceptance threshold. Placeholder values = the Midterm 0.50; Task 5 (ROC / PR analysis)
-# replaces them, possibly stricter for the movement gestures than for fist (STOP).
-GESTURE_THRESHOLDS = {c: CONF_THRESHOLD for c in CLASSES}
+# Per-gesture acceptance threshold, from the ROC / precision-recall analysis (src/training/thresholds.py, run on
+# models/best.onnx v3): the lowest confidence at which a gesture fires on another command's frames, or on a
+# no-gesture frame, at most 1% of the time on robot-camera clips from an unseen room. Never below the Midterm
+# 0.50; fist (STOP) stays at 0.50 because a false STOP is harmless and a missed one is not.
+# Re-run the analysis if the model changes.
+GESTURE_THRESHOLDS = {"fist": 0.50, "like": 0.69, "palm": 0.50, "rock": 0.73, "call": 0.73}
 UNCERTAIN_FLOOR = 0.25        # best class score above this but below the threshold => UNCERTAIN, else NO HAND
 DECISION_WINDOW = 5           # last n per-frame results considered
 DECISION_AGREE = 4            # a movement command needs k of the last n results to agree; otherwise STOP
