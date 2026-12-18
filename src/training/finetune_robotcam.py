@@ -18,6 +18,9 @@ The committed models/best.onnx (HaGRID only, same recipe) is evaluated the same 
 Usage (GPU environment with PyTorch + Ultralytics):
     python src/training/finetune_robotcam.py --hagrid <work>/gestures --robot <work>/robot_cam --out <work>/finetune
     python src/training/finetune_robotcam.py ... --eval-only      (re-evaluate existing runs)
+    python src/training/finetune_robotcam.py ... --runs final --repeat 1   (only the demo model)
+
+Robot-camera images labelled "none" (no gesture) are added as background images (empty label).
 """
 import argparse
 import json
@@ -51,12 +54,20 @@ def robot_manifest(robot):
     return m[m["gesture"].isin(C.CLASSES)]
 
 
-def make_data_yaml(run_dir, hagrid, robot, people):
+def robot_negatives(robot):
+    """'none' images (no gesture, empty label): background examples that teach the model not to fire."""
+    m = pd.read_csv(robot / "manifest.csv", dtype=str, keep_default_na=False)
+    m = m[m["file"].map(lambda f: (robot / "images" / f).exists())]
+    return m[m["gesture"] == "none"]
+
+
+def make_data_yaml(run_dir, hagrid, robot, people, repeat=ROBOT_REPEAT):
     run_dir.mkdir(parents=True, exist_ok=True)
     train = sorted(str(p) for p in (hagrid / "images" / "train").glob("*.jpg"))
     rob = robot_manifest(robot)
     rob_files = [str(robot / "images" / f) for f in rob[rob["person"].isin(people)]["file"]]
-    (run_dir / "train.txt").write_text("\n".join(train + rob_files * ROBOT_REPEAT) + "\n")
+    rob_files += [str(robot / "images" / f) for f in robot_negatives(robot)["file"]]
+    (run_dir / "train.txt").write_text("\n".join(train + rob_files * repeat) + "\n")
     yaml = (f"train: {(run_dir / 'train.txt').as_posix()}\n"
             f"val: {(hagrid / 'images' / 'val').as_posix()}\n"
             f"nc: {len(C.CLASSES)}\nnames: {C.CLASSES}\n")
@@ -64,15 +75,16 @@ def make_data_yaml(run_dir, hagrid, robot, people):
     return run_dir / "data.yaml", len(train), len(rob_files)
 
 
-def train_run(name, out, hagrid, robot, people, cfg):
+def train_run(name, out, hagrid, robot, people, cfg, repeat=ROBOT_REPEAT):
     from ultralytics import YOLO
     run_dir = out / name
     best = run_dir / "weights" / "best.pt"
     if best.exists():
         print(f"[{name}] already trained, skipping")
     else:
-        data, n_h, n_r = make_data_yaml(run_dir, hagrid, robot, people)
-        print(f"[{name}] training on {n_h} HaGRID + {n_r} robot-camera images (x{ROBOT_REPEAT}) from {people}")
+        data, n_h, n_r = make_data_yaml(run_dir, hagrid, robot, people, repeat)
+        print(f"[{name}] training on {n_h} HaGRID + {n_r} robot-camera images incl. negatives (x{repeat}) "
+              f"from {people}")
         t = time.time()
         YOLO("yolo11n.pt").train(data=str(data), project=str(out), name=name, exist_ok=True, device=0,
                                  workers=4, plots=True, **cfg)
@@ -139,18 +151,22 @@ def main():
     ap.add_argument("--robot", required=True, type=Path, help="robot-camera dataset from prepare_images.py")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--runs", nargs="+", help="train only these runs (e.g. final); default: final + every hold_<p>")
+    ap.add_argument("--repeat", type=int, default=ROBOT_REPEAT, help="times each robot-camera image is repeated")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     people = sorted(robot_manifest(args.robot)["person"].unique())
     plan = {"final": people, **{f"hold_{p}": [q for q in people if q != p] for p in people}}
+    if args.runs:
+        plan = {k: v for k, v in plan.items() if k in args.runs}
     cfg = notebook_train_cfg()
     print("TRAIN_CFG (from the notebook):", cfg)
     models = {"baseline_midterm": (C.MODEL_PATH, [])}
     for name, train_people in plan.items():
         onnx = args.out / name / "weights" / "best.onnx"
         if not args.eval_only:
-            onnx = train_run(name, args.out, args.hagrid, args.robot, train_people, cfg)
+            onnx = train_run(name, args.out, args.hagrid, args.robot, train_people, cfg, args.repeat)
         if onnx.exists():
             models[name] = (onnx, train_people)
     evaluate(models, args.robot, args.hagrid, args.out)
