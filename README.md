@@ -18,6 +18,12 @@ Pipeline: **Webcam → Preprocessing (CLAHE when dark, letterbox 640, normalize)
 
 Robot control (current): **Laptop keyboard → `controller.py` → USB serial → Arduino Uno → L298N → 4 DC motors**
 
+## Video Demonstration
+
+Watch the robot gesture-control demonstration video on Google Drive:
+
+- [Watch Demonstration Video (Google Drive)](https://drive.google.com/file/d/1adUqSw_LT5bzarxyUnVLZm6TB9a834Ws/view?usp=sharing)
+
 ## Layout
 ```
 src/config.py                         classes, commands, thresholds
