@@ -69,7 +69,16 @@ The standalone ESP32-CAM preview and recording tool is documented in [robot/data
 **Current limitation:** `robot/gesture-robo-code/gesture_control.py` launches the existing vision demo, but the demo currently uses the laptop camera and does not send gesture commands to the ESP32-CAM. ESP32 stream selection and gesture-driven robot movement are not implemented yet.
 
 ## Dataset
-See [dataset/README.md](dataset/README.md). HaGRID Sample 30k 384p from Kaggle (CC BY-SA 4.0).
+
+The vision model uses a balanced subset of [HaGRID](https://github.com/hukenovs/hagrid),
+sourced from the [HaGRID Sample 30k 384p Kaggle dataset](https://www.kaggle.com/datasets/innominate817/hagrid-sample-30k-384p)
+(CC BY-SA 4.0). The final dataset also includes 1,431 selected images from
+robot-mounted ESP32-CAM clips, as summarized in [the project report](docs/CV_ProjReport-Snorlax-na-Dog.pdf).
+
+For recording instructions, see the [camcorder README](robot/data-gathering-camcorder/README.md)
+and [camera recorder](robot/data-gathering-camcorder/camera_recorder.py); for camera setup,
+see the [robot README](robot/gesture-robo-code/README.md). The camcorder saves MP4s,
+which need frame extraction and labeling before training; raw recordings are Git-ignored.
 
 ## References
 The following (online) resources were used:
