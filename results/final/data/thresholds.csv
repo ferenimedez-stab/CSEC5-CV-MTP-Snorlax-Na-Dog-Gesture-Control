@@ -1,0 +1,6 @@
+gesture,threshold,roc_threshold,rule,robot_auc,robot_recall@t,robot_precision@t,robot_fpr_command@t,robot_fpr_no_gesture@t,robot_recall@0.50,robot_precision@0.50,robot_fpr_command@0.50,robot_fpr_no_gesture@0.50,hagrid_auc,hagrid_recall@t,hagrid_precision@t,hagrid_fpr_command@t,hagrid_fpr_no_gesture@t,hagrid_fpr_look-alike@t,hagrid_recall@0.50,hagrid_precision@0.50,hagrid_fpr_command@0.50,hagrid_fpr_no_gesture@0.50,hagrid_fpr_look-alike@0.50
+fist,0.5,0.79,STOP: kept at minimum,0.7694,0.4367,0.8562,0.0075,0.0867,0.4367,0.8562,0.0075,0.0867,0.9966,0.9933,0.9966,0.0008,0.0,0.0385,0.9933,0.9966,0.0008,0.0,0.0385
+like,0.69,0.69,ROC,0.8706,0.6233,0.9444,0.0092,0.0,0.6567,0.8491,0.0292,0.0,0.9879,0.9667,0.9797,0.0033,0.0032,0.0223,0.9733,0.9701,0.0033,0.0079,0.0462
+palm,0.5,0.11,minimum,0.9243,0.8467,0.9961,0.0008,0.0,0.8467,0.9961,0.0008,0.0,0.9966,0.99,0.9933,0.0,0.0032,0.3738,0.99,0.9933,0.0,0.0032,0.3738
+rock,0.73,0.73,ROC,0.8361,0.5533,0.9379,0.0092,0.0,0.63,0.875,0.0183,0.0333,0.9967,0.98,1.0,0.0,0.0,0.2446,0.9933,1.0,0.0,0.0,0.3354
+call,0.73,0.73,ROC,0.6785,0.1733,0.8125,0.01,0.0,0.24,0.699,0.0258,0.0,0.9899,0.9633,0.9897,0.0025,0.0,0.0077,0.9733,0.9832,0.0042,0.0,0.0185
