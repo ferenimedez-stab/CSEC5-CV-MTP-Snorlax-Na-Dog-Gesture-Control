@@ -2,13 +2,15 @@
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
-models/best.pt
 SnorlaxTheDog_Gestures/
 SnorlaxTheDog_Gestures-new/
-results/
+results/*
+!results/final/
 
 .DS_Store
 
 **/secrets.h
 
 PROJECT_CONTEXT.md
+
+docs/
