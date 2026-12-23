@@ -1,0 +1,5 @@
+model,robot_people_in_training,hagrid_test_acc,p01_acc (UNSEEN),p01_missed,p02_acc (UNSEEN),p02_missed,p01_acc (seen),p02_acc (seen)
+baseline_midterm,-,0.9919,0.6181,100,0.7619,14,,
+final,p01+p02,0.996,,1,,0,0.9968,1.0
+hold_p01,p02,1.0,0.6311,97,,0,,1.0
+hold_p02,p01,1.0,,0,0.8571,7,1.0,
